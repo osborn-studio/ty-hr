@@ -65,6 +65,7 @@ export function canUsePortal(c) { return c.profile_code !== 'config_admin' && ca
 export const navigation = [
   { id: 'payroll', name: '薪酬管理', icon: 'wallet', pages: [
     { id: 'payroll', name: '工资计算', subtitle: '批次、试算与核验', ready: true, access: canPayroll },
+    { id: 'payroll/history', name: '历史工资核对', subtitle: '已确认快照与原表差异核对', ready: true, access: canPayroll },
     {id:'payroll/contracts',name:'合同给薪核定',ready:true,access:c=>canRead(c,'payroll_sources')},
     {id:'payroll/setup/items',name:'工资项目设置',subtitle:'自定义项目与发布',ready:true,access:c=>canRead(c,'payroll_config')},
     {id:'payroll/setup/schemes',name:'工资方案设置',subtitle:'项目、依赖公式与方案版本',ready:true,access:c=>canRead(c,'payroll_config')},
