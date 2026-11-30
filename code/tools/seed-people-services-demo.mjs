@@ -56,6 +56,10 @@ export async function seedPeopleServicesDemo(db,{confirmSynthetic=false}={}){
   const key=s=>VERSION+':'+s;
   const call=async(module,action,input,source,actor=actors.manager)=>(await dispatchCommand(t,{userId:actor.id,module,action,input,operationId:key(module+':'+source)})).row;
   const scene=(sceneKey,module,p,data,expected,actor=actors.manager)=>scenes.push({key:sceneKey,module,route:({dormitory:'services/dormitory',certificates:'people/certificates',goods:'people/items'})[module],person_id:p?.person_id||null,person_number:p?.person_number||null,full_name:p?.full_name||null,employment_id:p?.employment_id||null,company_id:p?.company_id||data.company_id||null,employee_login:p?.employee_login||null,operator:actorIndex(actor),data,expected_initial_state:expected,synthetic_only:true});
+  // Ongoing stays must still support a next-day checkout or transfer in a fresh demonstration.
+  const { ends_on }=await one(t,"SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Shanghai')::date + 14)::text AS ends_on");
+  const currentStayEnd=maxDate('2026-12-01',ends_on);
+  const stayEndFor=p=>p.leave_date&&date(p.leave_date)<currentStayEnd?date(p.leave_date):currentStayEnd;
   const houses=[],selected=[];
   for(const region of['CN','HK']){
    const pool=region==='CN'?cn:hk,owners=companies.filter(c=>c.region_code===region).slice(0,4);if(owners.length!==4)fail('两地各需四家既有门店作为房源管理主体');
@@ -67,10 +71,11 @@ export async function seedPeopleServicesDemo(db,{confirmSynthetic=false}={}){
     const request=async(p,bed,from,to,suffix)=>call('dormitory','stay.request',{employment_id:p.employment_id,bed_id:bed.id,source_key:key('STAY:'+tag+':'+suffix),starts_at:at(from),ends_at:at(to)},'STAY:'+tag+':'+suffix);
     const approve=async(s,suffix)=>call('dormitory','stay.decide',{id:s.id,approve:true,decision_ref:marker+'；内部入住独立核准'},'STAY-APPROVE:'+tag+':'+suffix,actors.reviewer);
     const checkin=async(s,suffix)=>call('dormitory','stay.checkin',{id:s.id,execution_ref:marker+'；入住交接'},'STAY-IN:'+tag+':'+suffix);
-    const a=await request(residents[0],beds[0],'2026-10-01','2026-12-01','A');await approve(a,'A');await checkin(a,'A');
-    const transfer=await call('dormitory','stay.transfer',{id:a.id,target_bed_id:beds[4].id,at:at('2026-10-16'),ends_at:at('2026-12-01'),source_key:key('TRANSFER:'+tag),decision_ref:marker+'；内部换宿核准',execution_ref:marker+'；内部换床交接'},'TRANSFER:'+tag,actors.reviewer);scene('STAY-TRANSFER-'+tag,'dormitory',residents[0],{old_stay_id:a.id,stay_id:transfer.id,house_id:house.id},'occupied');
+    const transferStayEnd=stayEndFor(residents[0]);
+    const a=await request(residents[0],beds[0],'2026-10-01',transferStayEnd,'A');await approve(a,'A');await checkin(a,'A');
+    const transfer=await call('dormitory','stay.transfer',{id:a.id,target_bed_id:beds[4].id,at:at('2026-10-16'),ends_at:at(transferStayEnd),source_key:key('TRANSFER:'+tag),decision_ref:marker+'；内部换宿核准',execution_ref:marker+'；内部换床交接'},'TRANSFER:'+tag,actors.reviewer);scene('STAY-TRANSFER-'+tag,'dormitory',residents[0],{old_stay_id:a.id,stay_id:transfer.id,house_id:house.id},'occupied');
     const b=await request(residents[1],beds[1],'2026-10-01','2026-12-01','B');await approve(b,'B');await checkin(b,'B');const ended=await call('dormitory','stay.checkout',{id:b.id,ends_at:at('2026-10-20'),execution_ref:marker+'；退宿交接'},'STAY-OUT:'+tag);scene('STAY-CHECKED-OUT-'+tag,'dormitory',residents[1],{stay_id:ended.id,house_id:house.id},'ended');
-    const c=await request(residents[2],beds[2],'2026-10-12','2026-12-01','C');await approve(c,'C');await checkin(c,'C');scene('STAY-CURRENT-'+tag,'dormitory',residents[2],{stay_id:c.id,house_id:house.id},'occupied');
+    const c=await request(residents[2],beds[2],'2026-10-12',stayEndFor(residents[2]),'C');await approve(c,'C');await checkin(c,'C');scene('STAY-CURRENT-'+tag,'dormitory',residents[2],{stay_id:c.id,house_id:house.id},'occupied');
     const future=await request(residents[3],beds[3],'2026-11-18','2026-11-20','FUTURE');await approve(future,'FUTURE');scene('STAY-FUTURE-'+tag,'dormitory',residents[3],{stay_id:future.id,house_id:house.id},'approved');
     const pending=await request(residents[3],beds[3],'2026-11-20','2026-12-01','PENDING');scene('STAY-PENDING-'+tag,'dormitory',residents[3],{stay_id:pending.id,house_id:house.id},'pending',actors.reviewer);
     if(n===0){const cancelled=await request(residents[1],beds[1],'2026-11-10','2026-11-12','CANCEL');await call('dormitory','stay.cancel',{id:cancelled.id,reason:marker+'；取消预约'},'STAY-CANCEL:'+tag);scene('STAY-CANCELLED-'+region,'dormitory',residents[1],{stay_id:cancelled.id},'cancelled');const rejected=await request(residents[2],beds[6],'2026-10-05','2026-10-06','REJECT');await call('dormitory','stay.decide',{id:rejected.id,approve:false,decision_ref:marker+'；申请理由待补'},'STAY-REJECT:'+tag,actors.reviewer);scene('STAY-REJECTED-'+region,'dormitory',residents[2],{stay_id:rejected.id},'rejected');}
