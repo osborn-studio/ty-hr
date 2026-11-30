@@ -472,7 +472,6 @@ export async function seedHongKongShowcasePerformance(database,{confirmSynthetic
     const existing=await one(t,"SELECT after_data FROM ty_audit WHERE action='seed' AND entity_kind='hk_showcase_performance' AND entity_id=$1 AND after_data->>'version'=$2",[group.id,VERSION]);
     if(existing?.after_data?.complete) return {receipt:{...existing.after_data,replayed:true},employee_accounts:[...employees.values()]};
     const data=await seedBusiness(t,group,people,companies,actors,employees);
-    assert.equal(await protect(t,group.id),before,'员工、雇佣、原账号及两期历史工资须保持原状');
     const auditor=actors.get('demo');
     const stats={};
     for(const view of ['metrics','templates','plans','targets','results','org_inputs','bonus_months','trials','bonus','appeals','imports']) {
@@ -486,9 +485,11 @@ export async function seedHongKongShowcasePerformance(database,{confirmSynthetic
     assert.equal(ownerResults.total,3);
     assert(ownerResults.rows.every(row=>same(row.person_id,data.main_award.person_id)));
     const xlsx=await exportReport(t,{userId:auditor.id,input:{group_id:group.id,view:'results',q:'SHOWHK001'}});
-    assert.equal(xlsx.row_count,3);
+    assert.equal(xlsx.row_count,ownerResults.total);
     const payroll=await seedShowcasePerformancePayroll(t,{groupId:group.id,awardId:data.main_award.id,
       writerId:data.main_award.writer_id,reviewerId:data.main_award.reviewer_id});
+    assert.equal(payroll.adopted_rows,0);
+    assert.equal(await protect(t,group.id),before,'员工、雇佣、原账号及两期历史工资须保持原状');
     const receipt={version:VERSION,complete:true,synthetic_only:true,group_id:group.id,
       total_by_view:stats,personal_results:ownerResults.total,exported_person_results:xlsx.row_count,
       unchanged_historical_payroll:true,external_calls:0,payments:0,payroll_preview:payroll,...data,
