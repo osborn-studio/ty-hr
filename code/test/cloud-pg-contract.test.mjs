@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict';
 import { createDb, withTx } from '../app/db.mjs';
 
-if (!process.env.DATABASE_URL) throw new Error('本套必须显式连接隔离空PostgreSQL数据库');
-const db = await createDb({ url: process.env.DATABASE_URL });
+const url = new URL(process.env.DATABASE_URL || 'about:blank');
+if (!['postgres:','postgresql:'].includes(url.protocol) ||
+    !['127.0.0.1','localhost','[::1]'].includes(url.hostname) || url.search ||
+    !/^\/tyhr_verify_[a-f0-9]{16}$/.test(url.pathname)) {
+  throw new Error('只允许验收程序持有的独立空 PostgreSQL 数据库');
+}
+const db = await createDb({ url: url.href });
 let passed = 0;
 const check = (name, condition) => { assert.ok(condition, name); passed++; console.log(`PASS ${name}`); };
 try {
+  const { table_count } = (await db.query(`
+    SELECT count(*)::int AS table_count FROM pg_tables WHERE schemaname='public'
+  `)).rows[0];
+  assert.equal(table_count, 0, 'verification database must be empty');
   await db.exec(`CREATE FUNCTION app_init_session() RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'test initialization failure'; END $$`);
   for (let n = 0; n < 4; n++) {
     await assert.rejects(withTx(db, async () => 'must not execute'), /test initialization failure/);

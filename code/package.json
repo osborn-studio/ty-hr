@@ -60,7 +60,7 @@
     "init:outsourcing-demo": "node tools/init-outsourcing-demo.mjs --confirm-synthetic",
     "build": "vite build",
     "dev": "vite --host 127.0.0.1",
-    "start": "node app/cloud-server.mjs",
+    "start": "node server.mjs",
     "test:frontend": "npm run test --workspace frontend",
     "test:frontend-ui": "npm run test:ui --workspace frontend",
     "check:frontend": "npm run check --workspace frontend",

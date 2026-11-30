@@ -1,15 +1,50 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { createCloudApp } from '../app/cloud-server.mjs';
-import { withTx } from '../app/db.mjs';
+import { createApp } from '../app/server.mjs';
+import { createDb, withTx } from '../app/db.mjs';
 import { hashPassword } from '../app/services/auth.mjs';
 
-if (!process.env.DATABASE_URL) throw new Error('必须使用隔离空PostgreSQL数据库');
+const url = new URL(process.env.DATABASE_URL || 'about:blank');
+if (!['postgres:','postgresql:'].includes(url.protocol) ||
+    !['127.0.0.1','localhost','[::1]'].includes(url.hostname) || url.search ||
+    !/^\/tyhr_verify_[a-f0-9]{16}$/.test(url.pathname) || process.env.CONTROL_URL) {
+  throw new Error('只允许验收程序持有的独立空 PostgreSQL 数据库');
+}
 process.env.TYHR_DATA_MODE = 'postgres';
-const app = await createCloudApp();
-const db = app.db;
 let passed = 0;
 const check = (name, value) => { assert.ok(value, name); passed++; console.log('PASS '+name); };
+const probe = await createDb({ url: url.href });
+try {
+  const inventory = async () => (await probe.query(`
+    SELECT (SELECT count(*) FROM pg_tables WHERE schemaname='public')::int table_count,
+      EXISTS (SELECT 1 FROM pg_extension WHERE extname='btree_gist') AS extension_installed
+  `)).rows[0];
+  const before = await inventory();
+  assert.equal(before.table_count, 0, 'verification database must be empty');
+  await assert.rejects(createCloudApp(), /缺少迁移账本/);
+  const after = await inventory();
+  check('postgres cloud startup fails before changing a fresh database',
+    after.table_count === before.table_count && after.extension_installed === before.extension_installed);
+} finally {
+  await probe.close();
+}
+const initialized = await createApp({ skipDemoSeed: true });
+try {
+  const { rows: [first] } = await initialized.db.query('SELECT file,sha256 FROM schema_migration ORDER BY file LIMIT 1');
+  await initialized.db.query("UPDATE schema_migration SET sha256=repeat('0',64) WHERE file=$1", [first.file]);
+  try {
+    await assert.rejects(createCloudApp(), /迁移未就绪或与可信账本不符/);
+    const { rows: [after] } = await initialized.db.query('SELECT sha256 FROM schema_migration WHERE file=$1', [first.file]);
+    check('postgres startup rejects and preserves a mismatched migration ledger', after.sha256 === '0'.repeat(64));
+  } finally {
+    await initialized.db.query('UPDATE schema_migration SET sha256=$1 WHERE file=$2', [first.sha256, first.file]);
+  }
+} finally {
+  await initialized.db.close();
+}
+const app = await createCloudApp();
+const db = app.db;
 const q = async (sql, params = []) => (await db.query(sql, params)).rows;
 const password = randomBytes(18).toString('base64url');
 try {

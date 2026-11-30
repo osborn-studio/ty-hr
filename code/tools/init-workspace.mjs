@@ -1,5 +1,6 @@
 // Explicit local initialization: no customer imports or implicit password changes.
 import { createApp } from '../app/server.mjs';
+import { assertCloudMigrations } from '../app/cloud-server.mjs';
 import { withTx } from '../app/db.mjs';
 import { hashPassword } from '../app/services/auth.mjs';
 import { seedDemo } from '../app/services/foundation.mjs';
@@ -9,6 +10,7 @@ import { resolve } from 'node:path';
 if (!process.env.PGLITE_DATA_DIR && !process.env.DATABASE_URL) throw new Error('请明确指定 PGLITE_DATA_DIR 或 DATABASE_URL');
 const { db, server } = await createApp({skipDemoSeed:true});
 try {
+  await assertCloudMigrations(db);
   let password = process.env.TYHR_ADMIN_PASSWORD;
   let created = false;
   const account = await withTx(db, async tx => {

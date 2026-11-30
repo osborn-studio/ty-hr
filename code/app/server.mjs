@@ -192,7 +192,7 @@ const reqIp = (req) => {
   return xff || req.socket?.remoteAddress || null;
 };
 
-export async function createApp({ apiExtension = null, skipDemoSeed = false, nativeOnly = false } = {}) {
+export async function createApp({ apiExtension = null, skipDemoSeed = false, nativeOnly = false, verifyDatabase = null } = {}) {
   // ★ 数据目录：默认在内存里（每次启动都是干净库，适合演示与测试）。
   //   设了 PGLITE_DATA_DIR 就持久化到磁盘 —— 否则**重启即丢整个库**，
   //   而那比"会话丢"严重得多：丢的是全部考勤与工资条。
@@ -232,38 +232,39 @@ export async function createApp({ apiExtension = null, skipDemoSeed = false, nat
     get raw() { return baseDb.raw; },
   };
 
-  // 已存在迁移过的库不再重跑：迁移里有 CREATE TABLE，重跑会炸。
-  // 用核心表识别空库；仅空库建立迁移账本，不猜测存量库历史。
-  const fresh = (await db.query(
-    `SELECT count(*)::int n FROM pg_tables
-      WHERE schemaname='public' AND tablename='sys_perm_dim'`)).rows[0].n === 0;
-  await db.exec('CREATE EXTENSION IF NOT EXISTS btree_gist');
-  // ★ 迁移只在空库上跑。上了真 PG 之后，**迁移应该由部署步骤跑**，
-  //   而不是每次起服务顺手建表 —— 多副本同时启动就会撞在一起。
-  //   切片保留这个便利，但要写出来：它是便利，不是设计。
-  if (fresh) {
-    // Only a genuinely empty database may establish a complete migration ledger.
-    // Never infer or adopt migration history for an existing customer database.
-    await db.exec(`CREATE TABLE schema_migration (
-      file varchar(128) PRIMARY KEY, sha256 char(64) NOT NULL,
-      applied_at timestamptz NOT NULL DEFAULT now(), note varchar(200))`);
-    for (const m of MIGRATIONS) {
-      const sql = readFileSync(join(DB, m), 'utf8');
-      // A single exec keeps BEGIN/schema/ledger/COMMIT on one connection.
-      // withTx requires app_init_session(), which early migrations create.
-      const hash = createHash('sha256').update(sql).digest('hex');
-      const fileLiteral = m.replaceAll("'", "''");
-      await db.exec(`BEGIN;\n${sql}\nINSERT INTO schema_migration(file,sha256,note)
-        VALUES('${fileLiteral}','${hash}','fresh database initialization');\nCOMMIT;`);
+  let fresh = false;
+  try {
+    if (verifyDatabase) {
+      // 正式入口只核验已有数据库，扩展和迁移由部署步骤准备。
+      await verifyDatabase(db);
+    } else {
+      // 手动初始化和历史演示入口只在空库建立迁移账本。
+      fresh = (await db.query(
+        `SELECT count(*)::int n FROM pg_tables
+          WHERE schemaname='public' AND tablename='sys_perm_dim'`)).rows[0].n === 0;
+      await db.exec('CREATE EXTENSION IF NOT EXISTS btree_gist');
+      if (fresh) {
+        await db.exec(`CREATE TABLE schema_migration (
+          file varchar(128) PRIMARY KEY, sha256 char(64) NOT NULL,
+          applied_at timestamptz NOT NULL DEFAULT now(), note varchar(200))`);
+        for (const m of MIGRATIONS) {
+          const sql = readFileSync(join(DB, m), 'utf8');
+          // 一个连接内原子提交迁移与对应账本行。
+          const hash = createHash('sha256').update(sql).digest('hex');
+          const fileLiteral = m.replaceAll("'", "''");
+          await db.exec(`BEGIN;\n${sql}\nINSERT INTO schema_migration(file,sha256,note)
+            VALUES('${fileLiteral}','${hash}','fresh database initialization');\nCOMMIT;`);
+        }
+      } else {
+        await warnPendingMigrations(db);
+      }
     }
+    // 池连接还会在首次取用时初始化各自的权限临时表。
+    await db.initSession();
+  } catch (error) {
+    await baseDb.close().catch(() => {});
+    throw error;
   }
-  // ★ 不是空库 → 只**检测**有没有该跑而没跑的迁移，打一行警告。
-  //   为什么不自动跑，见 warnPendingMigrations 的注释：错误的账本比没有账本更危险。
-  else await warnPendingMigrations(db);
-
-  // 每个连接都要建临时表 —— 这是 app_init_session 存在的理由。
-  // 池化驱动由 db.mjs 在取连接时逐条做（WeakSet 记已初始化的连接）。
-  await db.initSession();
 
   // 会话有效期。★ 必须在 if (fresh) 之外：写在里面会被块级作用域关住，
   //   于是登录路径拿到 "SESSION_TTL is not defined" —— 一个看起来像漏了 import 的错。

@@ -15,6 +15,8 @@ services:
       TYHR_BROKER_QUERY_URL: "${TYHR_BROKER_QUERY_URL:-}"
       TYHR_BROKER_COMMAND_URL: "${TYHR_BROKER_COMMAND_URL:-}"
       TYHR_BROKER_TOKEN: "${TYHR_BROKER_TOKEN:-}"
+      TYHR_BROKER_REQUIRE_FULL_READINESS: "${TYHR_BROKER_REQUIRE_FULL_READINESS:-}"
+      TYHR_BROKER_TIMEOUT_MS: "${TYHR_BROKER_TIMEOUT_MS:-10000}"
       # In PostgreSQL mode supply persistent 32-byte base64 keys locally.
       # Keep the original keys with encrypted backups; never commit values.
       TYHR_INTEGRATION_VAULT_KEY: "${TYHR_INTEGRATION_VAULT_KEY:-}"
