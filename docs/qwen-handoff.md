@@ -25,6 +25,8 @@ npm run build
 
 发布目录保留 `server.mjs`、`package.json`、`package-lock.json`、`frontend/package.json`、`app/`、`db/` 和 `dist/`。其中 `frontend/package.json` 是锁文件中工作区的安装输入。迁移与建帐工具位于源码包的 `code/tools/`，由部署方显式执行。
 
+源码回归使用 `npm test`。构建后可用 `npm run test:frontend-ui` 启动隔离内存库，验证当前 React 与真实 Node API。该测试需要已安装的 Playwright Chromium，也可通过 `TYHR_TEST_BROWSER_EXECUTABLE` 指定 Chrome 可执行文件。
+
 在发布目录安装和启动。
 
 ```sh

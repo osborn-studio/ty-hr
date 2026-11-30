@@ -1,9 +1,22 @@
 import assert from'node:assert/strict';
 import{randomBytes}from'node:crypto';
 import{createCloudApp}from'../app/cloud-server.mjs';
-import{withTx}from'../app/db.mjs';
+import{createApp}from'../app/server.mjs';
+import{createDb,withTx}from'../app/db.mjs';
 import{hashPassword}from'../app/services/auth.mjs';
-if(!process.env.DATABASE_URL)throw new Error('Requires an isolated empty PostgreSQL database');
+const url=new URL(process.env.DATABASE_URL||'about:blank');
+if(!['postgres:','postgresql:'].includes(url.protocol)||
+   !['127.0.0.1','localhost','[::1]'].includes(url.hostname)||url.search||
+   !/^\/tyhr_verify_[a-f0-9]{16}$/.test(url.pathname)||process.env.CONTROL_URL){
+ throw new Error('Requires a runner-owned, isolated empty PostgreSQL database');
+}
+const probe=await createDb({url:url.href});
+try {
+ const {rows:[{table_count}]}=await probe.query("SELECT count(*)::int AS table_count FROM pg_tables WHERE schemaname='public'");
+ assert.equal(table_count,0,'verification database must be empty');
+}finally{await probe.close();}
+const initialized=await createApp({skipDemoSeed:true});
+await initialized.db.close();
 process.env.TYHR_DATA_MODE='postgres';
 const app=await createCloudApp(),db=app.db;let checks=0,key=0;
 const check=(label,value)=>{assert.ok(value,label);checks++;console.log('PASS '+label);};
@@ -48,10 +61,11 @@ try{
  const newLogin=await fetch(base+'/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({login:createInput.login,password:created.credential_once})});const loginResult=await newLogin.json();tokens.push(loginResult.token);
  check('created operator authenticates with required credential change',newLogin.status===200&&(await post('query','system.workspace',{kind:'portal',group_id:group.id},2)).status===428);
  const changed=await fetch(base+'/api/me/password',{method:'POST',headers:{authorization:`Bearer ${tokens[2]}`,'content-type':'application/json'},body:JSON.stringify({oldPassword:created.credential_once,newPassword:randomBytes(18).toString('base64url')})});check('new operator changes password through original strong session guard',changed.status===200);
- const boot=await fetch(base+'/api/foundation/bootstrap',{headers:{authorization:`Bearer ${tokens[2]}`}});const directory=await boot.json();assert.equal(boot.status,200,JSON.stringify({error:directory.error,message:directory.message}));check('managed account bootstrap supplies directory without full HR history',directory.capabilities.directory_only&&directory.employments.length===0&&directory.accounts.length===0);
+ const boot=await fetch(base+'/api/foundation/bootstrap',{headers:{authorization:`Bearer ${tokens[2]}`}});const directory=await boot.json();assert.equal(boot.status,200,JSON.stringify({error:directory.error,message:directory.message}));
+ check('managed account bootstrap supplies only the authorized directory',directory.companies.length===1&&Number(directory.companies[0].id)===Number(company.id)&&directory.capabilities.can_manage_access===false&&directory.employments.length===0&&directory.accounts.length===0);
  const forms=await post('query','system.workspace',{kind:'portal',view:'forms',group_id:group.id,company_id:company.id},2);check('ordinary operator uses own form catalogue without workflow design access',forms.status===200&&forms.body.rows.some(f=>Number(f.id)===Number(form.id))&&!forms.body.capabilities.can_design_forms);
  check('ordinary operator cannot read form designer',(await post('query','system.workspace',{kind:'forms',group_id:group.id,company_id:company.id},2)).status===403);
- const forbiddenLegacy=await fetch(base+'/api/customer-payroll/batches',{headers:{authorization:`Bearer ${tokens[2]}`}});check('native grant account cannot bypass through legacy business route',forbiddenLegacy.status===403);
+ const forbiddenLegacy=await fetch(base+'/api/customer-payroll/batches',{headers:{authorization:`Bearer ${tokens[2]}`}});check('native grant account cannot bypass through the retired business route',forbiddenLegacy.status===404&&(await forbiddenLegacy.json()).error==='E_NATIVE_API_REQUIRED');
  check('coarse v2 adapter cannot bypass native complete grants',(await post('query','payroll.batches',{group_id:group.id},2)).status===403);
  const own=(await command('instance.submit',{form_id:form.id,company_id:company.id,title:'虚构员工报修',values:{description:'虚构灯泡损坏'}},2)).instance;check('ordinary typed command uses authenticated original applicant',Number(own.applicant_id)===Number(created.operator.id));
  await command('role.revoke_member',{membership_id:membership.id,expected_revision:membership.revision,reason:'虚构岗位撤销测试'});
