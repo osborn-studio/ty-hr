@@ -64,7 +64,21 @@ export async function approveStatutoryConfiguration(t,{userId,input,operationId}
  const c=await get(t,input.id);await H.access(t,userId,c.person_id?'payroll_confirm':'payroll_config','approve',c,['data','status']);
  return H.cmd(t,{userId,operationId,operation:'statutory.config.approve',input,execute:async()=>{const r=await one(t,'SELECT * FROM ty_pay_stat_config WHERE id=$1 FOR UPDATE',[c.id]);if(await sameHuman(t,r.created_by,userId)||await humanIsPerson(t,userId,r.group_id,r.person_id))deny('薪税基线/资格不能由同一人员或受益人核准');if(r.status!=='draft')conflict('薪税版本已处理');revision(r,input.expected_revision);await validate(t,r);await t.query("UPDATE ty_pay_stat_config SET status='approved',approved_by=$2,approved_at=clock_timestamp()WHERE id=$1",[r.id,userId]);return{config_id:r.id};},receipt:async v=>({config:await H.project(t,userId,res(c),c,await get(t,v.config_id))})});
 }
-export async function statutoryWorkspace(t,{userId,input}){const rows=await q(t,'SELECT cfg.*,c.name company_name,c.ledger_id FROM ty_pay_stat_config cfg JOIN ty_company c ON c.id=cfg.company_id WHERE cfg.group_id=$1 ORDER BY cfg.id DESC',[id(input.group_id)]),out=[],companies=input.company_id?await companyDescendants(t,id(input.company_id)):null,ledgers=input.ledger_id?await ledgerDescendants(t,id(input.ledger_id)):null;for(const r of rows){if(input.system&&r.system!==input.system||ledgers&&!ledgers.includes(String(r.ledger_id))||input.kind&&input.kind!==r.kind||input.person_id&&input.person_id!=r.person_id||companies&&!companies.includes(String(r.company_id)))continue;const v=await H.project(t,userId,res(r),r,r);if(v)out.push(v);}return paging(search(out,input.q,['stable_key','kind','system']),input);}
+export async function statutoryWorkspace(t,{userId,input}){
+ const rows=await q(t,`SELECT cfg.*,c.name company_name,c.ledger_id,p.full_name,p.person_number
+  FROM ty_pay_stat_config cfg JOIN ty_company c ON c.id=cfg.company_id
+  LEFT JOIN ty_person p ON p.id=cfg.person_id AND p.group_id=cfg.group_id
+  WHERE cfg.group_id=$1 AND ($2::text IS NULL OR cfg.status=$2) ORDER BY cfg.id DESC`,[id(input.group_id),input.status||null]);
+ const out=[],companies=input.company_id?await companyDescendants(t,id(input.company_id)):null,ledgers=input.ledger_id?await ledgerDescendants(t,id(input.ledger_id)):null;
+ for(const r of rows){
+  if(input.system&&r.system!==input.system||ledgers&&!ledgers.includes(String(r.ledger_id))||
+     input.kind&&input.kind!==r.kind||input.person_id&&!same(input.person_id,r.person_id)||
+     companies&&!companies.includes(String(r.company_id)))continue;
+  const value=await H.project(t,userId,res(r),r,r);
+  if(value)out.push(value);
+ }
+ return paging(search(out,input.q,['stable_key','kind','system','full_name','person_number']),input);
+}
 function independent(c,component){const p=c.policy.data,o=c.opening.data,v=c.period_parameters,typ=c.type;
  if(typ==='HK_MPF_INDUSTRY'){const x=industryCalculation(c),side=component===p.employee_code?'employee':'employer';return{target:x[side].target,initial:o[side+'_target'],state:x[side].state,requiresReversalReview:x[side].requiresReversalReview===true,result:x};}
  if(typ==='CN_IIT'){const x=cnCumulativeIIT({incomeBefore:o.income,deductibleBefore:o.deductible,specialBefore:o.special,otherBefore:o.other,basicBefore:o.basic,taxWithheldBefore:o.tax_recognized,currentIncomeDelta:c.native_income,currentDeductibleDelta:c.native_deductible,currentSpecialDelta:c.native_special,currentOtherDelta:c.native_other,basicForPeriod:c.native_basic,basicAlreadyRecognized:'0',brackets:p.brackets});return{target:x.taxTarget,initial:o.tax_recognized,result:x};}

@@ -53,5 +53,33 @@ const db=await createDb({url:process.env.DATABASE_URL||undefined});let checks=0;
  const reassigned=await run(S.previewProfiles,{...assignment,rulebook_id:alt.id,rows:[{employment_id:44901,expected_head_id:firstDraft.configs[0].id,parameters:{}}]});
  ok('switching an existing employee to a compatible scheme carries the wage parameters without dummy edits',String(reassigned.rows[0].scheme.id)===String(alt.id)&&reassigned.rows[0].after.monthly.value===params.monthly.value&&!Object.keys(reassigned.rows[0].delta).length);
  const items=await withTx(db,t=>S.setupWorkspace(t,{userId:44900,input:{group_id:44900,view:'items',page:1,page_size:10}}));ok('new custom definitions remain visible on first catalogue page',items.rows.slice(0,3).every(r=>r.custom));
+
+ await db.exec("UPDATE ty_company SET org_level='group' WHERE id=44900; INSERT INTO ty_company(id,group_id,ledger_id,code,name,parent_company_id,org_level)VALUES(44903,44900,44900,'BATCH-CHILD','薪酬测试品牌',44900,'brand')");
+ const childBook=await cfg('rulebook',44903,'CN_PAYROLL',data,{stable_key:'BATCH-OPTIONS-CHILD'});
+ const startsLate=await cfg('rulebook',44900,'CN_PAYROLL',data,{stable_key:'BATCH-OPTIONS-LATE',valid_from:'2026-11-15'});
+ const endsEarly=await cfg('rulebook',44900,'CN_PAYROLL',data,{stable_key:'BATCH-OPTIONS-EARLY',valid_to:'2026-11-28'});
+ const findBatchOptions=(options={},userId=44900)=>withTx(db,t=>P.workspace(t,{
+  userId,input:{group_id:44900,company_id:44900,view:'configs',kind:'rulebook',system:'CN_PAYROLL',period:'2026-11',batch_options:true,...options},
+ }));
+ const ruleOptions=await findBatchOptions();
+ const optionIds=ruleOptions.rows.map(r=>String(r.id));
+ ok('batch options return authorized approved rules covering the chosen company and entire month',
+  optionIds.includes(String(book.id))&&optionIds.includes(String(localBook.id))&&
+  ![childBook,startsLate,endsEarly].some(r=>optionIds.includes(String(r.id)))&&
+  ruleOptions.rows.every(r=>Number(r.company_id)===44900&&r.system==='CN_PAYROLL'&&r.status==='approved'));
+ const regularOptions=await findBatchOptions({batch_options:false});
+ ok('ordinary config lookup continues to show descendant and other-month rules',
+  [childBook,startsLate,endsEarly].every(rule=>regularOptions.rows.some(r=>String(r.id)===String(rule.id))));
+ const unenabled=await findBatchOptions({system:'HK_PAYROLL'});
+ ok('an unenabled system has no batch options',unenabled.total===0&&unenabled.system_enabled===false);
+ await reject('batch options require an actual payroll month',()=>findBatchOptions({period:undefined}),/期间必须/);
+ await grant(44906,'payroll_run',['create'],{company:44901});
+ await reject('a different company create grant cannot read batch options',()=>findBatchOptions({},44906),/FORBIDDEN/);
+ await grant(44907,'payroll_slips_read_all',['read'],{fields:['id','status','kind','company_id','data.pay_subject_key']});
+ const filteredRelation=await findBatchOptions({kind:'relationship',q:'SETUP-PAYER-44900'},44907);
+ ok('batch relationship lookup searches and returns only visible subject fields',
+  filteredRelation.total===2&&filteredRelation.rows.every(r=>r.data?.pay_subject_key==='SETUP-PAYER-44900'&&r.data?.tax_subject_key===undefined));
+ ok('hidden tax subject cannot influence batch option count',
+  (await findBatchOptions({kind:'relationship',q:'SETUP-TAX-44900'},44907)).total===0);
  console.log(JSON.stringify({suite:'payroll-setup-core',driver:db.driver,checks,passed:checks,external_calls:0}));
 }finally{await db.close();}
