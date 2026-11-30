@@ -40,16 +40,17 @@ const same = (a, b) => String(a) === String(b);
 const number = index => 'SHOWHK' + String(index + 1).padStart(3, '0');
 
 async function createActors(t, groupId, credentials) {
-  const role = await one(t, "SELECT id FROM sys_role WHERE code='ty_group_hr_director'");
   await t.query("SELECT setval(pg_get_serial_sequence('sys_data_scope','id'),max(id),true) FROM sys_data_scope");
   const actors = [];
-  for (const [login, label, password] of credentials) {
+  for (const { login, label, password, profile, roleCode } of credentials) {
+    const role = await one(t, 'SELECT id FROM sys_role WHERE code=$1 AND is_active', [roleCode]);
+    assert(role, `缺少演示角色 ${roleCode}`);
     const actor = await one(t, 'INSERT INTO sys_account(login,display_name) VALUES($1,$2) RETURNING id', [login, label]);
     const scope = await one(t, "INSERT INTO sys_data_scope(name,combinator) VALUES($1,'intersection') RETURNING id", [version + '-' + login]);
     await t.query(`INSERT INTO sys_user_role(user_id,role_id,data_scope_id,effective_from,grant_kind,grant_reason)
       VALUES($1,$2,$3,'2020-01-01','ROLE','专用本机演示')`, [actor.id, role.id, scope.id]);
     await t.query(`INSERT INTO ty_test_account_profile(account_id,group_id,profile_code,seed_version)
-      VALUES($1,$2,'group_hr_director',$3)`, [actor.id, groupId, version]);
+      VALUES($1,$2,$3,$4)`, [actor.id, groupId, profile, version]);
     await t.query(`INSERT INTO ty_access_grant(account_id,group_id,can_read,can_write,valid_from)
       VALUES($1,$2,true,true,'2020-01-01')`, [actor.id, groupId]);
     await t.query('SELECT fn_credential_set($1,$2)', [actor.id, hashPassword(password)]);
@@ -239,7 +240,11 @@ try {
 const app = await createApp({ skipDemoSeed: true });
 try {
   await assertCloudMigrations(app.db);
-  const credentials = [['show_hr', '集团人事 · 演示经办'], ['show_review', '集团人事 · 演示复核']].map(([login, label]) => [login, label, randomBytes(15).toString('base64url') + 'A7!']);
+  const credentials = [
+    ['show_hr', '集团人事 · 演示经办', 'group_hr_director', 'ty_group_hr_director'],
+    ['show_review', '集团人事 · 演示复核', 'group_hr_director', 'ty_group_hr_director'],
+    ['demo', '全权限演示', 'demo', 'admin'],
+  ].map(([login, label, profile, roleCode]) => ({ login, label, profile, roleCode, password: randomBytes(15).toString('base64url') + 'A7!' }));
   const receipt = await withTx(app.db, async t => {
     await t.query('LOCK TABLE ty_group IN EXCLUSIVE MODE');
     assert.equal((await one(t, 'SELECT count(*)::int n FROM ty_group')).n, 0, '专用演示库已有数据，保持原状并直接启动服务');
@@ -258,7 +263,7 @@ try {
     return { version, groupId, people: staff.length, employments: relations.length, synthetic_only: true, results };
   });
   const save = (filename, value) => writeFile(resolve(out, filename), JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' });
-  await save('accounts.private.json', { host: '127.0.0.1', port, accounts: credentials.map(([login, label, password]) => ({ login, label, password })) });
+  await save('accounts.private.json', { host: '127.0.0.1', port, accounts: credentials.map(({login, label, password}) => ({ login, label, password })) });
   await save('runtime.private.json', { database_url: target.href, database, port, host: '127.0.0.1', code_dir: fileURLToPath(new URL('..', import.meta.url)) });
   await save('fixture-receipt.json', receipt);
   console.log(JSON.stringify(receipt));
