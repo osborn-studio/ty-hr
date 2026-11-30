@@ -56,10 +56,10 @@ export async function seedPeopleServicesDemo(db,{confirmSynthetic=false}={}){
   const key=s=>VERSION+':'+s;
   const call=async(module,action,input,source,actor=actors.manager)=>(await dispatchCommand(t,{userId:actor.id,module,action,input,operationId:key(module+':'+source)})).row;
   const scene=(sceneKey,module,p,data,expected,actor=actors.manager)=>scenes.push({key:sceneKey,module,route:({dormitory:'services/dormitory',certificates:'people/certificates',goods:'people/items'})[module],person_id:p?.person_id||null,person_number:p?.person_number||null,full_name:p?.full_name||null,employment_id:p?.employment_id||null,company_id:p?.company_id||data.company_id||null,employee_login:p?.employee_login||null,operator:actorIndex(actor),data,expected_initial_state:expected,synthetic_only:true});
-  // Ongoing stays must still support a next-day checkout or transfer in a fresh demonstration.
+  // Keep current reminder and next-day housing scenarios usable in a fresh demonstration.
   const { ends_on }=await one(t,"SELECT ((clock_timestamp() AT TIME ZONE 'Asia/Shanghai')::date + 14)::text AS ends_on");
-  const currentStayEnd=maxDate('2026-12-01',ends_on);
-  const stayEndFor=p=>p.leave_date&&date(p.leave_date)<currentStayEnd?date(p.leave_date):currentStayEnd;
+  const currentDemoExpiry=maxDate('2026-12-01',ends_on);
+  const stayEndFor=p=>p.leave_date&&date(p.leave_date)<currentDemoExpiry?date(p.leave_date):currentDemoExpiry;
   const houses=[],selected=[];
   for(const region of['CN','HK']){
    const pool=region==='CN'?cn:hk,owners=companies.filter(c=>c.region_code===region).slice(0,4);if(owners.length!==4)fail('两地各需四家既有门店作为房源管理主体');
@@ -118,9 +118,10 @@ export async function seedPeopleServicesDemo(db,{confirmSynthetic=false}={}){
    const h=await call('certificates','holding.submit',{type_id:tp.id,...(p?{employment_id:p.employment_id}:{}),source_key:key('HOLDING:'+code),revision,...(supersedes?{supersedes_id:supersedes}:{}),issuer:tp.jurisdiction==='HK'?'湾仔员工服务中心':'虹桥员工服务中心',number_text:'TY-CERT-'+code+'-'+revision,valid_from:from,valid_to:term==='fixed'?to:null,term_mode:term,evidence_ref:'行政人事证照登记-'+code,evidence_hash:'REGISTER-REF-'+code+'-'+revision},'HOLDING:'+code+':'+revision);
    if(verify)await call('certificates','holding.verify',{id:h.id,verification_ref:marker+'；仅资料项目已核对，原件及适用资格分别管理'},'HOLDING-VERIFY:'+code+':'+revision,actors.reviewer);return h;
   };
+  const storeLicenseExpiry=['2026-11-25','2026-10-31','2027-10-01',currentDemoExpiry];
   for(const {house,owner,residents,tag}of houses){
    const storeType=await type(owner,'STORE-LICENSE',owner.region_code==='HK'?'食肆牌照（经营场景适用待核）':'食品经营许可（经营场景适用待核）','company','pending');await requirement(storeType,null,'STORE:'+tag);
-   const store=await holdingFor(storeType,null,'STORE:'+tag,{to:tag.endsWith('-0')?'2026-11-25':tag.endsWith('-1')?'2026-10-31':'2027-10-01'});holdings.push({holding:store,company:owner});scene('STORE-LICENSE-'+tag,'certificates',null,{company_id:owner.id,holding_id:store.id,type_id:storeType.id,requirement_kind:'pending'},'verified_fictional_fields_applicability_pending');
+   const store=await holdingFor(storeType,null,'STORE:'+tag,{to:storeLicenseExpiry[Number(tag.at(-1))]});holdings.push({holding:store,company:owner});scene('STORE-LICENSE-'+tag,'certificates',null,{company_id:owner.id,holding_id:store.id,type_id:storeType.id,requirement_kind:'pending'},'verified_fictional_fields_applicability_pending');
    if(tag.endsWith('-2')){const loan=await call('certificates','original.borrow',{id:store.id,borrower_person_id:residents[1].person_id,source_key:key('BORROW-RETURNED:'+tag),borrowed_at:'2026-11-01T09:00:00+08:00',due_at:'2026-11-10T18:00:00+08:00'},'BORROW-RETURNED:'+tag);await call('certificates','original.return',{id:loan.id,returned_at:'2026-11-05T17:00:00+08:00',return_ref:marker+'；原件内部归还交接'},'ORIGINAL-RETURN:'+tag);scene('ORIGINAL-RETURNED-'+tag,'certificates',residents[1],{holding_id:store.id,custody_id:loan.id},'returned_original_history_preserved');}
    if(tag.endsWith('-0')){const renewal=await holdingFor(storeType,null,'STORE:'+tag,{from:'2026-11-25',to:'2027-11-25',revision:2,supersedes:store.id});scene('STORE-RENEWAL-'+tag,'certificates',null,{company_id:owner.id,old_holding_id:store.id,holding_id:renewal.id},'future_renewal_original_risk_retained');const borrow=await call('certificates','original.borrow',{id:store.id,borrower_person_id:residents[0].person_id,source_key:key('BORROW:'+tag),borrowed_at:'2026-11-16T09:00:00+08:00',due_at:'2026-11-20T18:00:00+08:00'},'BORROW:'+tag);scene('ORIGINAL-BORROW-'+tag,'certificates',residents[0],{holding_id:store.id,custody_id:borrow.id},'borrowed_fictional_original');}
    if(owner.region_code==='HK'&&tag.endsWith('-2')){const liquor=await type(owner,'LIQUOR-SCENE','酒牌（仅具体售酒场景待核）','company','pending','unknown');await requirement(liquor,null,'LIQUOR:'+tag);const h=await holdingFor(liquor,null,'LIQUOR:'+tag,{term:'unknown',verify:false});scene('HK-LIQUOR-APPLICABILITY','certificates',null,{company_id:owner.id,holding_id:h.id,type_id:liquor.id},'pending_not_universal_requirement');}
