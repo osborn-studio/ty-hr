@@ -7,6 +7,7 @@ export function portError(code, message, status = 400) {
 }
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const NAME = /^[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*$/;
+const PUBLIC_BROKER_ERROR = /^E_[A-Z][A-Z0-9_]{0,95}$/;
 // An 8MB original becomes about 11.2MB in a JSON Base64 envelope.
 // Bound the actual received bytes, including streamed responses.
 async function boundedBrokerText(response){
@@ -23,18 +24,23 @@ function endpoint(value, name) {
   try { url = new URL(value); } catch { throw portError('E_BROKER_CONFIG', `${name}未配置有效URL`, 503); }
   const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
   if ((url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback)) || url.username || url.password || url.hash) {
-    throw portError('E_BROKER_CONFIG', `${name}必须使用HTTPS或回环测试地址，凭据单独配置`, 503);
+    throw portError('E_BROKER_CONFIG', `${name}必须使用HTTPS或受信回环地址，凭据单独配置`, 503);
   }
   return url.href;
 }
 
 // This is an application-owned protocol, not an undocumented vendor API.
 // A provider adapter must satisfy its atomic command and session contracts.
-export function createBrokerClient({ capabilitiesUrl, queryUrl, commandUrl, token, timeoutMs = 10000, fetchImpl = fetch } = {}) {
-  const urls = { capabilities: endpoint(capabilitiesUrl, '能力探针'), query: endpoint(queryUrl, '查询地址'), command: endpoint(commandUrl, '命令地址') };
+export function createBrokerClient({ capabilitiesUrl, queryUrl, commandUrl, token, timeoutMs = 10000, fetchImpl = fetch, requiredOperations } = {}) {
+  const urls = {
+    capabilities: endpoint(capabilitiesUrl, '能力探针'),
+    query: endpoint(queryUrl, '查询地址'),
+    command: endpoint(commandUrl, '命令地址'),
+  };
   if (typeof token !== 'string' || token.length < 16) throw portError('E_BROKER_CONFIG', '需配置服务端Broker凭据', 503);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 50 || timeoutMs > 120000) throw portError('E_BROKER_CONFIG', 'Broker超时配置无效', 503);
   let ready = false;
+  let currentProbe;
   async function request(kind, envelope) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -48,29 +54,49 @@ export function createBrokerClient({ capabilitiesUrl, queryUrl, commandUrl, toke
       let body;
       try { body = JSON.parse(raw); } catch { throw new Error('invalid response'); }
       if (!response.ok) {
-        const known = object(body) && object(body.error) && typeof body.error.code === 'string';
-        if (known && response.status >= 400 && response.status < 500) throw portError(body.error.code, body.error.message || 'Broker拒绝当前操作', response.status);
+        const known = object(body?.error) && typeof body.error.code === 'string'
+          && PUBLIC_BROKER_ERROR.test(body.error.code) && !body.error.code.startsWith('E_BROKER_');
+        if (known && response.status >= 400 && response.status < 500 && kind !== 'capabilities') {
+          const message = typeof body.error.message === 'string' ? body.error.message.slice(0, 500) : '数据服务拒绝当前操作';
+          const rejection = portError(body.error.code, message, response.status);
+          rejection.brokerRejection = message;
+          throw rejection;
+        }
         throw new Error('upstream failure');
       }
       if (!object(body)) throw new Error('invalid response');
       return body;
     } catch (error) {
-      if (error.status && error.status < 500) throw error;
+      if (error.brokerRejection !== undefined) throw error;
       if (kind === 'command') throw portError('E_BROKER_EXECUTION_UNKNOWN', '执行结果待核，请按原操作编号对账，勿换编号重试', 503);
       throw portError('E_BROKER_UNAVAILABLE', '数据服务暂不可用，请重试查询', 503);
     } finally { clearTimeout(timer); }
   }
+  async function probe() {
+    const capabilities = await request('capabilities');
+    const required = ['atomic_commands', 'session_identity', 'scoped_authorization', 'idempotency', 'decimal_strings'];
+    if (capabilities.protocol !== DOMAIN_PROTOCOL || required.some(k => capabilities[k] !== true)) {
+      throw portError('E_BROKER_CAPABILITY', 'Broker缺少事务、会话授权、幂等或精确金额能力', 503);
+    }
+    if (requiredOperations) {
+      if (capabilities.ready !== true || !Array.isArray(capabilities.operations)) {
+        throw portError('E_BROKER_CAPABILITY', 'Broker尚未就绪或未声明支持的领域操作', 503);
+      }
+      const advertised = new Set(capabilities.operations.map(op => `${op?.kind}:${op?.name}`));
+      const missing = requiredOperations.filter(op => !advertised.has(`${op.kind}:${op.name}`));
+      if (missing.length) throw portError('E_BROKER_CAPABILITY', `Broker缺少 ${missing.length} 项操作，首项 ${missing[0].name}`, 503);
+    }
+    ready = true;
+    return { protocol: DOMAIN_PROTOCOL, verified_contract: true, vendor_connection_verified: false };
+  }
   return {
     mode: 'broker',
-    async initialize() {
-      const capabilities = await request('capabilities');
-      const required = ['atomic_commands', 'session_identity', 'scoped_authorization', 'idempotency', 'decimal_strings'];
-      if (capabilities.protocol !== DOMAIN_PROTOCOL || required.some(k => capabilities[k] !== true)) {
+    initialize() {
+      currentProbe ??= probe().catch(error => {
         ready = false;
-        throw portError('E_BROKER_CAPABILITY', 'Broker缺少事务、会话授权、幂等或精确金额能力', 503);
-      }
-      ready = true;
-      return { protocol: DOMAIN_PROTOCOL, verified_contract: true, vendor_connection_verified: false };
+        throw error;
+      }).finally(() => { currentProbe = undefined; });
+      return currentProbe;
     },
     async call(kind, name, input, context = {}, operationId) {
       if (!ready) throw portError('E_BROKER_NOT_READY', 'Broker能力尚未核验', 503);

@@ -23,7 +23,13 @@ export function cloudConfiguration(env = process.env) {
 export async function assertCloudMigrations(db) {
   const dir = join(HERE, '..', 'db');
   const names = (await readdir(dir)).filter(f => /^\d{3}_.*\.sql$/.test(f)).sort();
-  const rows = (await db.query('SELECT file,sha256 FROM schema_migration ORDER BY file')).rows;
+  const { ledger_ready, extension_ready } = (await db.query(`
+    SELECT to_regclass('public.schema_migration') IS NOT NULL AS ledger_ready,
+      EXISTS (SELECT 1 FROM pg_extension WHERE extname='btree_gist') AS extension_ready
+  `)).rows[0];
+  if (!ledger_ready) throw new Error('缺少迁移账本：请先初始化空库，或对存量库核验并受控迁移。');
+  if (!extension_ready) throw new Error('PostgreSQL 缺少 btree_gist 扩展：请由数据库管理员检查部署。');
+  const rows = (await db.query('SELECT file,sha256 FROM public.schema_migration ORDER BY file')).rows;
   const applied = new Map(rows.map(r => [r.file, r.sha256]));
   for (const name of names) {
     const expected = createHash('sha256').update(await readFile(join(dir, name))).digest('hex');
@@ -36,10 +42,11 @@ export async function assertCloudMigrations(db) {
 export async function createCloudApp() {
   const config = cloudConfiguration();
   if (config.mode === 'broker') return { ...(await createBrokerApp(config)), config };
-  const app = await createApp({ apiExtension: createCloudApiExtension(), skipDemoSeed: true, nativeOnly: true });
+  const verifyDatabase = config.mode === 'postgres' ? assertCloudMigrations : null;
+  const app = await createApp({ apiExtension: createCloudApiExtension(), skipDemoSeed: true, nativeOnly: true, verifyDatabase });
   const stops=[];
   try {
-    await assertCloudMigrations(app.db);
+    if (!verifyDatabase) await assertCloudMigrations(app.db);
     attachFrontend(app.server, config.frontendDir);
     const worker=await import('./workers/learning-worker.mjs'),integrationWorker=await import('./workers/integration-worker.mjs');
     const report=(label,fallback)=>error=>console.error(label,String(error.code||fallback).replace(/[^A-Z0-9_]/g,'').slice(0,64));
@@ -58,7 +65,7 @@ export async function createCloudApp() {
   } catch (error) { await Promise.all(stops.map(stop=>stop()));await app.db.close(); throw error; }
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+export async function startCloudServer() {
   const app = await createCloudApp();
   app.server.listen(app.config.port, app.config.host, () => console.log(`ty-hr ${app.config.mode} 单进程服务已启动 ${app.config.host}:${app.config.port}`));
   let closing = false;
@@ -69,4 +76,8 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     app.server.close(async () => { await app.stopBackgroundWorkers?.(); await app.db?.close(); clearTimeout(timeout); });
   };
   process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+  await startCloudServer();
 }

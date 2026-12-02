@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { createBrokerClient, createDomainPort, DOMAIN_PROTOCOL } from '../app/domain-port.mjs';
 import { withTx } from '../app/db.mjs';
 import { cloudConfiguration } from '../app/cloud-server.mjs';
+import { describeBrokerOperations } from '../app/broker-app.mjs';
 
 test('cloud requires an explicit persistent data choice, rejects physical multi-library and production WASM', () => {
   assert.throws(() => cloudConfiguration({}), /显式配置/);
@@ -65,7 +66,7 @@ async function fakeBroker(t, handler, options = {}) {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const broker = createBrokerClient({ capabilitiesUrl: base+'/capabilities', queryUrl: base+'/query', commandUrl: base+'/command', token: 'test-only-service-key-1234', timeoutMs: options.timeoutMs || 1000 });
+  const broker = createBrokerClient({ capabilitiesUrl: base+'/capabilities', queryUrl: base+'/query', commandUrl: base+'/command', token: 'test-only-service-key-1234', timeoutMs: options.timeoutMs || 1000, requiredOperations: options.requiredOperations });
   return { broker, requests };
 }
 
@@ -89,6 +90,47 @@ test('non-atomic provider is rejected before any command', async t => {
   assert.equal(requests.length, 0);
 });
 
+test('full readiness requires available adapter and exact kinds for all release and authentication handlers', async t => {
+  const requiredOperations = describeBrokerOperations();
+  assert.ok(requiredOperations.length > 500);
+  assert.ok(requiredOperations.some(op => op.name === 'auth.session' && op.kind === 'query'));
+  assert.ok(requiredOperations.some(op => op.name === 'system.command.status' && op.kind === 'query'));
+  for (const capabilities of [caps, { ...caps, ready: false, operations: requiredOperations }, {
+    ...caps, ready: true, operations: requiredOperations.map(op => op.name === 'auth.session' ? { ...op, kind: 'command' } : op),
+  }]) {
+    const { broker } = await fakeBroker(t, () => {}, { capabilities, requiredOperations });
+    await assert.rejects(broker.initialize(), { code: 'E_BROKER_CAPABILITY' });
+  }
+  const { broker } = await fakeBroker(t, () => {}, { capabilities: { ...caps, ready: true, operations: requiredOperations }, requiredOperations });
+  assert.equal((await broker.initialize()).verified_contract, true);
+});
+
+test('failed capability probe invalidates readiness until a successful probe, and concurrent probes share a request', async () => {
+  let fail = false;
+  let probes = 0;
+  let queries = 0;
+  const base = 'http://127.0.0.1';
+  const broker = createBrokerClient({ capabilitiesUrl: base+'/capabilities', queryUrl: base+'/query', commandUrl: base+'/command', token: 'test-only-service-key-1234', fetchImpl: async url => {
+    if (url.endsWith('/capabilities')) {
+      probes++;
+      if (fail) throw new Error('temporary outage');
+      return Response.json(caps);
+    }
+    queries++;
+    return Response.json({ result: [] });
+  } });
+  await Promise.all([broker.initialize(), broker.initialize()]);
+  assert.equal(probes, 1);
+  fail = true;
+  await assert.rejects(broker.initialize(), { code: 'E_BROKER_UNAVAILABLE' });
+  await assert.rejects(broker.call('query', 'auth.session', {}, {}), { code: 'E_BROKER_NOT_READY' });
+  assert.equal(queries, 0);
+  fail = false;
+  await broker.initialize();
+  assert.deepEqual(await broker.call('query', 'auth.session', {}, {}), []);
+  assert.equal(queries, 1);
+});
+
 test('missing or mismatched command receipt remains unknown, never success or automatic retry', async t => {
   const { broker, requests } = await fakeBroker(t, async (_, res) => res.end(JSON.stringify({ result: { status: 'posted' }, receipt: { atomic: true, operation_id: 'another-operation' } })));
   await broker.initialize();
@@ -101,6 +143,20 @@ test('broker timeout yields unknown write and no automatic second write', async 
   await broker.initialize();
   await assert.rejects(broker.call('command', 'payroll.confirm', {}, { userId: 7 }, 'stable-slow-command'), { code: 'E_BROKER_EXECUTION_UNKNOWN' });
   assert.equal(requests.length, 1);
+});
+
+test('only a structured public broker rejection confirms a command was rejected', async t => {
+  const { broker } = await fakeBroker(t, (req, res, envelope) => {
+    res.writeHead(409, { 'content-type': 'application/json' });
+    const code = envelope.input.code;
+    res.end(JSON.stringify({ error: { code, message: '合成错误' } }));
+  });
+  await broker.initialize();
+  const reject = code => broker.call('command', 'payroll.confirm', { code }, { userId: 7 }, 'stable-error-operation');
+  await assert.rejects(reject('E_TEST_BUSINESS_CONFLICT'), { code: 'E_TEST_BUSINESS_CONFLICT', status: 409 });
+  for (const uncertain of ['conflict', 'E_BROKER_EXECUTION_UNKNOWN']) {
+    await assert.rejects(reject(uncertain), { code: 'E_BROKER_EXECUTION_UNKNOWN', status: 503 });
+  }
 });
 
 test('broker requires secure endpoints and credentials outside URLs', () => {

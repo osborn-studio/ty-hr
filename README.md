@@ -4,6 +4,10 @@
 
 ## 当前进度
 
+- [香港门店薪酬与考勤演示](docs/manual/现场演示与录制_20261201.md)提供独立的合成账套、两期历史工资、跨店雇佣和核定考勤的现场操作路线。
+
+- [242工资项目公式与跨模块取数](docs/releases/242-payroll-formulas.md)：工资项目直接设置公式、19项函数与试算、已核绩效/培训/住宿费用按公式入薪；[操作补充](docs/manual/工资项目公式与跨模块算薪_20261118.md)。
+
 - [V11易用性与演示增补](docs/releases/20261117-v11-usability-demo.md)：组织图可拖动调宽、常用菜单前置、蓝白金层次增强，追加绩效与培训考试全流程场景。
 
 - V10本地开发与演示交付已完成：React工作台、单Node服务、PostgreSQL及完整演示帐套。范围与生产对接边界见[开发进度](docs/development-status.md)，资料及验收见[V10交付记录](docs/releases/20261117-v10-delivery.md)。
@@ -34,7 +38,7 @@ npm run test:frontend-ui
 npm run test:platform-ui --workspace frontend
 ```
 
-配置部署环境变量后使用`npm start`；也可按`.env.example`配置本地`.env`，运行`node --env-file=.env app/cloud-server.mjs`。正式入口要求显式PostgreSQL/Broker连接，核心空库不会自动建立演示用户或帐套。
+配置部署环境变量后使用 `npm start`。也可按 `.env.example` 配置本地 `.env`，运行 `node --env-file=.env server.mjs`。正式服务要求显式 PostgreSQL 或 Broker 连接。空 PostgreSQL 库须按[部署说明](docs/deployment.md)初始化后再启动。千问发布目录及验收见[移植交接](docs/qwen-handoff.md)。
 
 React工作台为`/`；存活及就绪探针`/livez`、`/readyz`。账号与演示数据必须显式初始化，初始口令由本地安全配置提供，不在仓库公布。原`serve`和`/workspace`保留供原业务验证，默认PGlite内存模式重启清空，不能用于生产。
 

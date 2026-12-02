@@ -1,9 +1,20 @@
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { createBrokerClient, createDomainPort, portError } from './domain-port.mjs';
+import { createBrokerClient, createDomainPort, DOMAIN_PROTOCOL, portError } from './domain-port.mjs';
 import { createFrontendHandler, FRONTEND_HEADERS } from './frontend-static.mjs';
 import { domainOperations,operationBodyLimit } from './cloud-api.mjs';
 import { toHttp } from './errors.mjs';
+
+const AUTH_OPERATIONS = {
+  'auth.login': 'command', 'auth.session': 'query', 'auth.me': 'query',
+  'auth.capabilities': 'query', 'auth.password': 'command', 'auth.logout': 'command',
+};
+export function describeBrokerOperations(operations = domainOperations()) {
+  return [
+    ...Object.entries(AUTH_OPERATIONS).map(([name, kind]) => ({ name, kind })),
+    ...Object.entries(operations).map(([name, { kind }]) => ({ name, kind })),
+  ];
+}
 
 const json = (res, status, body) => { res.writeHead(status, { ...FRONTEND_HEADERS, 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(body)); };
 async function body(req,limit=1024*1024) {
@@ -40,15 +51,17 @@ function readRoute(url) {
 // No PG connection, raw SQL endpoint, child process or hidden in-memory database
 // is created in broker mode. The external adapter owns authenticated sessions.
 export async function createBrokerApp(config, { broker: suppliedBroker } = {}) {
+  const operations = domainOperations();
   const broker = suppliedBroker || createBrokerClient({
     capabilitiesUrl: process.env.TYHR_BROKER_CAPABILITIES_URL,
     queryUrl: process.env.TYHR_BROKER_QUERY_URL,
     commandUrl: process.env.TYHR_BROKER_COMMAND_URL,
     token: process.env.TYHR_BROKER_TOKEN,
     timeoutMs: Number(process.env.TYHR_BROKER_TIMEOUT_MS || 10000),
+    requiredOperations: process.env.TYHR_BROKER_REQUIRE_FULL_READINESS === '1' ? describeBrokerOperations(operations) : undefined,
   });
   await broker.initialize();
-  const port = createDomainPort({ broker, operations: domainOperations() });
+  const port = createDomainPort({ broker, operations });
   const serve = createFrontendHandler(config.frontendDir);
   // Bounded local login burst protection; provider must also enforce account
   // rate limits. Addresses are taken from the socket, not untrusted proxy text.
@@ -59,7 +72,7 @@ export async function createBrokerApp(config, { broker: suppliedBroker } = {}) {
       if(url.pathname.startsWith('/auth/sso/'))return url.pathname==='/auth/sso/entrypoints'&&req.method==='GET'?json(res,200,{entries:[]}):json(res,503,{error:'E_SSO_BACKEND_REQUIRED',message:'企业平台登录需由Broker服务端提供身份验证和事务处理器'});
       if(/^\/api\/integrations\/callback\//.test(url.pathname))return json(res,503,{error:'E_CALLBACK_BACKEND_REQUIRED',message:'请将签名回调接入Broker服务端事务处理器'});
       if (url.pathname === '/livez') return json(res, 200, { status: 'alive', mode: 'broker' });
-      if (url.pathname === '/readyz') { await broker.initialize(); return json(res, 200, { status: 'ready', mode: 'broker', protocol: 'tyhr-domain-port/1' }); }
+      if (url.pathname === '/readyz') { await broker.initialize(); return json(res, 200, { status: 'ready', mode: 'broker', protocol: DOMAIN_PROTOCOL }); }
       if (await serve(req, res)) return;
       if (url.pathname === '/login' && req.method === 'POST') {
         const address = req.socket.remoteAddress || 'unknown';
@@ -68,22 +81,40 @@ export async function createBrokerApp(config, { broker: suppliedBroker } = {}) {
         if (loginAttempts.size > 10000 && !loginAttempts.has(address)) throw portError('E_RATE_LIMITED', '登录繁忙，请稍后重试', 429);
         const entry = loginAttempts.get(address) || { start: now, count: 0 }; entry.count++; loginAttempts.set(address, entry);
         if (entry.count > 30) throw portError('E_RATE_LIMITED', '登录尝试过于频繁', 429);
-        const input = await body(req);
-        if (typeof input.login !== 'string' || typeof input.password !== 'string' || input.login.length > 160 || input.password.length > 1024) throw portError('E_TY_ARGUMENT', '请输入有效账号和密码', 422);
-        return json(res, 200, await broker.call('command', 'auth.login', { login: input.login, password: input.password }, { source: address }, req.headers['idempotency-key'] || randomUUID()));
+        const input = await body(req, 16 * 1024);
+        const login = typeof input.login === 'string' ? input.login.trim() : '';
+        if (!login || login.length > 128 || typeof input.password !== 'string' || input.password.length > 1024) throw portError('E_TY_ARGUMENT', '请输入有效账号和密码', 422);
+        return json(res, 200, await broker.call('command', 'auth.login', { login, password: input.password }, { source: address }, req.headers['idempotency-key'] || randomUUID()));
       }
-      const token = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-      if (!token || token.length > 4096) throw portError('E_UNAUTHENTICATED', '请先登录', 401);
+      const token = /^Bearer +(\S{1,4096})$/i.exec(req.headers.authorization || '')?.[1];
+      if (!token) throw portError('E_UNAUTHENTICATED', '请先登录', 401);
       const session = await broker.call('query', 'auth.session', {}, { sessionToken: token });
-      if (session.status !== 'ok' || !Number.isSafeInteger(session.userId) || session.userId < 1) throw portError('E_UNAUTHENTICATED', '登录已失效，请重新登录', 401);
+      if (session?.status === 'expired') throw portError('E_SESSION_EXPIRED', '登录已过期，请重新登录', 401);
+      if (session?.status === 'revoked') throw portError('E_SESSION_REVOKED', '登录已失效，请重新登录', 401);
+      if (session?.status === 'missing') throw portError('E_UNAUTHENTICATED', '请先登录', 401);
+      if (session?.status !== 'ok' || !Number.isSafeInteger(session.userId) || session.userId < 1) {
+        throw portError('E_BROKER_PROTOCOL', '数据服务未返回有效的登录状态', 503);
+      }
       const context = { userId: session.userId, sessionToken: token };
       if (session.mustChange && !['/api/me/password', '/api/me/logout'].includes(url.pathname)) throw portError('E_PWD_CHANGE_REQUIRED', '请先修改初始口令', 428);
       if (url.pathname === '/api/me' && req.method === 'GET') return json(res, 200, await broker.call('query', 'auth.me', {}, context));
       if (url.pathname === '/api/me/capabilities' && req.method === 'GET') return json(res, 200, await broker.call('query', 'auth.capabilities', {}, context));
       if (url.pathname === '/api/me/logout' && req.method === 'POST') return json(res, 200, await broker.call('command', 'auth.logout', {}, context, req.headers['idempotency-key'] || randomUUID()));
-      if (url.pathname === '/api/me/password' && req.method === 'POST') return json(res, 200, await broker.call('command', 'auth.password', await body(req), context, req.headers['idempotency-key'] || randomUUID()));
+      if (url.pathname === '/api/me/password' && req.method === 'POST') {
+        const input = await body(req, 16 * 1024);
+        const oldPassword = input.oldPassword ?? input.old;
+        const newPassword = input.newPassword ?? input.new;
+        if ([oldPassword, newPassword].some(value => typeof value !== 'string' || value.length > 1024)) {
+          throw portError('E_TY_ARGUMENT', '请输入有效的当前口令和新口令', 422);
+        }
+        return json(res, 200, await broker.call('command', 'auth.password', { oldPassword, newPassword }, context, req.headers['idempotency-key'] || randomUUID()));
+      }
       const match = /^\/api\/v2\/(query|command)\/([a-z][a-z0-9._-]{1,100})$/.exec(url.pathname);
-      if (match && req.method === 'POST') {
+      if (match) {
+        if (req.method !== 'POST') {
+          res.setHeader('allow', 'POST');
+          return json(res, 405, { error: 'E_PORT_ARGUMENT', message: '请使用POST提交结构化参数' });
+        }
         const input = await body(req,operationBodyLimit(match[1],match[2]));
         const result = match[1] === 'query'
           ? await port.queryView(match[2], input, context)
@@ -94,7 +125,9 @@ export async function createBrokerApp(config, { broker: suppliedBroker } = {}) {
       if (mapped) return json(res, 200, await port.queryView(mapped.name, mapped.input, context));
       return json(res, 404, { error: 'E_OPERATION_NOT_FOUND', message: '当前云端适配器尚未开放此操作' });
     } catch (error) {
-      const out = toHttp(error);
+      const out = error.brokerRejection !== undefined
+        ? { status: error.status, body: { error: error.code, message: error.brokerRejection } }
+        : toHttp(error);
       if (!res.headersSent) json(res, out.status, out.body);
       else res.end();
     }

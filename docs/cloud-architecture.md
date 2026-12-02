@@ -4,7 +4,7 @@
 
 ## 部署边界
 
-`code/app/cloud-server.mjs` 是标准入口。缺少明确数据模式或连接时启动失败；它核对数据库全部迁移文件及 SHA256，遇到缺失、未知迁移或哈希变化时停止。静态资源由同一进程托管，资源缺失与 API 错误不会返回成功的首页 HTML。
+`code/server.mjs` 是发布入口，复用 `code/app/cloud-server.mjs` 的启动逻辑。缺少明确数据模式或连接时启动失败。PostgreSQL 模式在启动前核对全部迁移文件及 SHA256，遇到缺失、未知迁移或哈希变化时停止。静态资源由同一进程托管，资源缺失与 API 错误不会返回成功的首页 HTML。
 
 `TYHR_DATA_MODE=postgres` 使用 `DATABASE_URL`。`broker` 模式使用服务端能力、查询和命令端点，不同时连接本地数据库。`pglite_demo` 只用于显式隔离演示，生产模式禁止。旧 `CONTROL_URL` 物理分库模式不用于标准云端部署。
 
